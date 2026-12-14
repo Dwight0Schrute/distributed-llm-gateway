@@ -1,0 +1,122 @@
+services:
+  pgvector:
+    image: pgvector/pgvector:pg16
+    container_name: llm-gateway-pgvector
+    environment:
+      POSTGRES_DB: llm_gateway
+      POSTGRES_USER: gateway_user
+      POSTGRES_PASSWORD: ${GW_DB_BOOTSTRAP_PASSWORD:-gw_pgvector_secret_2026}
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgvector_data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway_user -d llm_gateway"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: llm-gateway-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:UseSVE=0"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 8s
+      timeout: 5s
+      retries: 12
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: llm-gateway-kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:UseSVE=0"
+      KAFKA_CLUSTERS_0_NAME: llm-gateway-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  mock-llm:
+    build: .
+    container_name: llm-gateway-mock-upstream
+    command: ["uvicorn", "mock_upstream.server:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
+    ports:
+      - "8001:8001"
+
+  gateway:
+    build: .
+    container_name: llm-gateway-api
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      AWS_ENDPOINT_URL: http://host.docker.internal:4566
+      REDIS_URL: redis://host.docker.internal:6379/1
+      POSTGRES_HOST: pgvector
+      POSTGRES_PORT: 5432
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENAI_BASE_URL: http://mock-llm:8001/openai/v1
+      ANTHROPIC_BASE_URL: http://mock-llm:8001/anthropic/v1
+      FALLBACK_BASE_URL: http://mock-llm:8001/fallback/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      pgvector:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      mock-llm:
+        condition: service_started
+
+  telemetry-worker:
+    build: .
+    container_name: llm-gateway-telemetry-worker
+    command: ["python", "-m", "worker.telemetry_consumer"]
+    env_file:
+      - .env
+    environment:
+      AWS_ENDPOINT_URL: http://host.docker.internal:4566
+      REDIS_URL: redis://host.docker.internal:6379/1
+      POSTGRES_HOST: pgvector
+      POSTGRES_PORT: 5432
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      pgvector:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  redis-standalone:
+    image: redis:7-alpine
+    container_name: llm-gateway-redis-standalone
+    profiles: ["standalone"]
+    ports:
+      - "6379:6379"
+
+volumes:
+  pgvector_data:
